@@ -46,13 +46,17 @@ end
 function slots!(ir::IR)
   slots = Dict()
   for b in blocks(ir)
-    # Block arguments
+    # Block arguments. Each one is read from its slot once, at the start of the
+    # block, and its uses read that value. The copies for all of a block's
+    # branches come before the branches, so a use that read the slot itself
+    # could see a copy made for a branch that is not taken (#177).
     if b.id != 1
-      for (i, var) in enumerate(BasicBlock(b).args)
-        slots[var] = phislot(b.id, i)
+      args, argtypes = BasicBlock(b).args, BasicBlock(b).argtypes
+      for (i, var) in enumerate(args)
+        slots[var] = insert!(b, i, Statement(phislot(b.id, i), type = argtypes[i]))
       end
-      empty!(BasicBlock(b).args)
-      empty!(BasicBlock(b).argtypes)
+      empty!(args)
+      empty!(argtypes)
     end
     # Catch branches
     for (v, st) in b
@@ -68,8 +72,8 @@ function slots!(ir::IR)
     for br in BasicBlock(b).branches
       isreturn(br) && continue
       dests = [phislot(br.block, i) for i = 1:length(br.args)]
-      # Resolve sources to the slots they will become, so that cycles introduced
-      # by block-argument permutations (e.g. swaps) can be detected and broken.
+      # Block arguments are copied from the values read at the start of their
+      # block, which these copies can't overwrite.
       srcs = [get(slots, a, a) for a in br.args]
       copyargs!(b, dests, srcs)
       empty!(br.args)

@@ -82,6 +82,33 @@ for n in 0:6
   @test roundtrip(rotate_loop, 1, 2, 3, n) == rotate_loop(1, 2, 3, n)
 end
 
+# The copies for a branch back to a block, which permutes its arguments, must not
+# change the arguments seen by the block's exit when that branch comes first, nor
+# the arguments read in a block the loop dominates (#177).
+function swaps_ir(; exit_args)
+  ir = IR()
+  argument!(ir)  # self
+  x, y, n = argument!(ir), argument!(ir), argument!(ir)
+  b2, b3 = block!(ir), block!(ir)
+  a, b, i = argument!(b2), argument!(b2), argument!(b2)
+  branch!(IRTools.block(ir, 1), 2, x, y, 0)
+  done = push!(b2, xcall(Base, :>=, i, n))
+  branch!(b2, 2, b, a, push!(b2, xcall(Base, :+, i, 1)), unless = done)
+  if exit_args
+    a3, b3_ = argument!(b3), argument!(b3)
+    branch!(b2, 3, a, b)
+    return!(b3, push!(b3, xcall(Core, :tuple, a3, b3_)))
+  else
+    branch!(b2, 3)
+    return!(b3, push!(b3, xcall(Core, :tuple, a, b)))
+  end
+  return ir
+end
+for exit_args in (true, false), n in 0:3
+  @test IRTools.evalir(swaps_ir(; exit_args), nothing, :x, :y, n) ==
+    (iseven(n) ? (:x, :y) : (:y, :x))
+end
+
 function err(f)
   try
     f()
