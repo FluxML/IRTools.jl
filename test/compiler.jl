@@ -109,6 +109,39 @@ for exit_args in (true, false), n in 0:3
     (iseven(n) ? (:x, :y) : (:y, :x))
 end
 
+# The same for a branch whose condition is an argument that its copies overwrite.
+let ir = IR()
+  argument!(ir)  # self
+  x, y = argument!(ir), argument!(ir)
+  b2, b3 = block!(ir), block!(ir)
+  p, q = argument!(b2), argument!(b2)
+  branch!(IRTools.block(ir, 1), 2, x, y)
+  branch!(b2, 3, unless = p)
+  branch!(b2, 2, q, false)
+  return!(b3, q)
+  @test IRTools.evalir(ir, nothing, false, true) == true
+  @test IRTools.evalir(ir, nothing, true, false) == false
+end
+
+# Testing a loop variable must narrow its type in the loop body.
+mutable struct AnyNode
+  val::Float64
+  next::Any
+end
+
+function sum_nodes(x)
+  s = 0.0
+  while x isa AnyNode
+    s += x.val
+    x = x.next
+  end
+  return s
+end
+
+let nodes = AnyNode(1.0, AnyNode(2.0, nothing))
+  @test @inferred(roundtrip(sum_nodes, nodes)) == 3.0
+end
+
 function err(f)
   try
     f()

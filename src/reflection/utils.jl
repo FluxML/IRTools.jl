@@ -42,21 +42,35 @@ function copyargs!(b, dests, srcs)
   return b
 end
 
+# Move the arguments of each branch to a block of their own when a block has several
+# branches, so that they are only copied if that branch is taken (#177).
+# Loading block arguments into SSA values instead would lose type narrowing, which
+# inference applies to slots but not to values read from them.
+function splitedges!(ir::IR)
+  for b in blocks(ir)
+    any(isconditional, branches(b)) || continue
+    for (i, br) in enumerate(branches(b))
+      (isreturn(br) || br == unreachable || isempty(br.args)) && continue
+      new = block!(ir)
+      push!(branches(new), Branch(nothing, br.block, copy(br.args)))
+      branches(b)[i] = Branch(br, block = new.id, args = Any[])
+    end
+  end
+  return ir
+end
+
 # TODO: handle undef arguments properly.
 function slots!(ir::IR)
+  splitedges!(ir)
   slots = Dict()
   for b in blocks(ir)
-    # Block arguments. Each one is read from its slot once, at the start of the
-    # block, and its uses read that value. The copies for all of a block's
-    # branches come before the branches, so a use that read the slot itself
-    # could see a copy made for a branch that is not taken (#177).
+    # Block arguments
     if b.id != 1
-      args, argtypes = BasicBlock(b).args, BasicBlock(b).argtypes
-      for (i, var) in enumerate(args)
-        slots[var] = insert!(b, i, Statement(phislot(b.id, i), type = argtypes[i]))
+      for (i, var) in enumerate(BasicBlock(b).args)
+        slots[var] = phislot(b.id, i)
       end
-      empty!(args)
-      empty!(argtypes)
+      empty!(BasicBlock(b).args)
+      empty!(BasicBlock(b).argtypes)
     end
     # Catch branches
     for (v, st) in b
@@ -72,8 +86,8 @@ function slots!(ir::IR)
     for br in BasicBlock(b).branches
       isreturn(br) && continue
       dests = [phislot(br.block, i) for i = 1:length(br.args)]
-      # Block arguments are copied from the values read at the start of their
-      # block, which these copies can't overwrite.
+      # Resolve sources to the slots they will become, so that cycles introduced
+      # by block-argument permutations (e.g. swaps) can be detected and broken.
       srcs = [get(slots, a, a) for a in br.args]
       copyargs!(b, dests, srcs)
       empty!(br.args)
