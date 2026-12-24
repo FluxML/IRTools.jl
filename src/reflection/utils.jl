@@ -42,8 +42,26 @@ function copyargs!(b, dests, srcs)
   return b
 end
 
+# Move the arguments of each branch to a block of their own when a block has several
+# branches, so that they are only copied if that branch is taken (#177).
+# Loading block arguments into SSA values instead would lose type narrowing, which
+# inference applies to slots but not to values read from them.
+function splitedges!(ir::IR)
+  for b in blocks(ir)
+    any(isconditional, branches(b)) || continue
+    for (i, br) in enumerate(branches(b))
+      (isreturn(br) || br == unreachable || isempty(br.args)) && continue
+      new = block!(ir)
+      push!(branches(new), Branch(nothing, br.block, copy(br.args)))
+      branches(b)[i] = Branch(br, block = new.id, args = Any[])
+    end
+  end
+  return ir
+end
+
 # TODO: handle undef arguments properly.
 function slots!(ir::IR)
+  splitedges!(ir)
   slots = Dict()
   for b in blocks(ir)
     # Block arguments

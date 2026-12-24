@@ -82,6 +82,66 @@ for n in 0:6
   @test roundtrip(rotate_loop, 1, 2, 3, n) == rotate_loop(1, 2, 3, n)
 end
 
+# The copies for a branch back to a block, which permutes its arguments, must not
+# change the arguments seen by the block's exit when that branch comes first, nor
+# the arguments read in a block the loop dominates (#177).
+function swaps_ir(; exit_args)
+  ir = IR()
+  argument!(ir)  # self
+  x, y, n = argument!(ir), argument!(ir), argument!(ir)
+  b2, b3 = block!(ir), block!(ir)
+  a, b, i = argument!(b2), argument!(b2), argument!(b2)
+  branch!(IRTools.block(ir, 1), 2, x, y, 0)
+  done = push!(b2, xcall(Base, :>=, i, n))
+  branch!(b2, 2, b, a, push!(b2, xcall(Base, :+, i, 1)), unless = done)
+  if exit_args
+    a3, b3_ = argument!(b3), argument!(b3)
+    branch!(b2, 3, a, b)
+    return!(b3, push!(b3, xcall(Core, :tuple, a3, b3_)))
+  else
+    branch!(b2, 3)
+    return!(b3, push!(b3, xcall(Core, :tuple, a, b)))
+  end
+  return ir
+end
+for exit_args in (true, false), n in 0:3
+  @test IRTools.evalir(swaps_ir(; exit_args), nothing, :x, :y, n) ==
+    (iseven(n) ? (:x, :y) : (:y, :x))
+end
+
+# The same for a branch whose condition is an argument that its copies overwrite.
+let ir = IR()
+  argument!(ir)  # self
+  x, y = argument!(ir), argument!(ir)
+  b2, b3 = block!(ir), block!(ir)
+  p, q = argument!(b2), argument!(b2)
+  branch!(IRTools.block(ir, 1), 2, x, y)
+  branch!(b2, 3, unless = p)
+  branch!(b2, 2, q, false)
+  return!(b3, q)
+  @test IRTools.evalir(ir, nothing, false, true) == true
+  @test IRTools.evalir(ir, nothing, true, false) == false
+end
+
+# Testing a loop variable must narrow its type in the loop body.
+mutable struct AnyNode
+  val::Float64
+  next::Any
+end
+
+function sum_nodes(x)
+  s = 0.0
+  while x isa AnyNode
+    s += x.val
+    x = x.next
+  end
+  return s
+end
+
+let nodes = AnyNode(1.0, AnyNode(2.0, nothing))
+  @test @inferred(roundtrip(sum_nodes, nodes)) == 3.0
+end
+
 function err(f)
   try
     f()
