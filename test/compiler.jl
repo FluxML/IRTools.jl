@@ -799,3 +799,29 @@ end
   bt = try prepend_stmts(throws_on_line, 1) catch; stacktrace(catch_backtrace()) end
   @test any(fr -> endswith(String(fr.file), "compiler.jl") && fr.line == throw_line, bt)
 end
+
+# Redefining a global recompiles the generated code that uses it (#182).
+@static if VERSION >= v"1.12"
+  const redef_const = 2.0
+  struct RedefStruct; x; end
+  redef_call(x) = redef_const * x
+  redef_return() = redef_const
+  redef_branch() = redef_const > 2 ? 1 : 0
+  redef_lambda(x) = x > 0 ? redef_const * x : x
+  redef_struct(x) = RedefStruct(x)
+
+  @test roundtrip(redef_call, 1.0) == 2.0
+  @test roundtrip(redef_return) == 2.0
+  @test roundtrip(redef_branch) == 0
+  @test anf(redef_lambda, 1.0) == 2.0
+  @test roundtrip(redef_struct, 1) isa RedefStruct
+
+  const redef_const = 3.0
+  struct RedefStruct; x; y; RedefStruct(x) = new(x, x); end
+
+  @test roundtrip(redef_call, 1.0) == 3.0
+  @test roundtrip(redef_return) == 3.0
+  @test roundtrip(redef_branch) == 1
+  @test anf(redef_lambda, 1.0) == 3.0
+  @test roundtrip(redef_struct, 1) isa RedefStruct
+end

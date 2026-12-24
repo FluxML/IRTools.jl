@@ -207,6 +207,35 @@ function globalrefs!(ir::IR, mod::Module)
   return ir
 end
 
+# Since Julia 1.12 globals can be redefined, which invalidates only the code with an edge
+# to their binding. Base adds these edges just for generators that return expressions.
+@static if isdefined(Core, :BindingPartition)
+  function bindings!(bs, x)
+    if x isa GlobalRef
+      push!(bs, convert(Core.Binding, x))
+    elseif x isa Expr
+      foreach(a -> bindings!(bs, a), x.args)
+    elseif x isa Core.ReturnNode
+      isdefined(x, :val) && bindings!(bs, x.val)
+    elseif x isa Core.GotoIfNot
+      bindings!(bs, x.cond)
+    elseif x isa Core.EnterNode
+      isdefined(x, :scope) && bindings!(bs, x.scope)
+    elseif x isa Core.PiNode
+      bindings!(bs, x.val)
+    end
+    return bs
+  end
+
+  function bindingedges!(ci::CodeInfo)
+    bs = unique!(foldl(bindings!, ci.code, init = Core.Binding[]))
+    isempty(bs) || (ci.edges = Any[something(ci.edges, ())..., bs...])
+    return ci
+  end
+else
+  bindingedges!(ci::CodeInfo) = ci
+end
+
 function update!(ci::CodeInfo, ir::IR; mod::Module = ir.meta isa Meta ? ir.meta.method.module : Main)
   @static if VERSION ≥ v"1.12.0-DEV.173"
     globalrefs!(ir, mod)
@@ -221,4 +250,5 @@ function update!(ci::CodeInfo, ir::IR; mod::Module = ir.meta isa Meta ? ir.meta.
     end
   end
   update!(ci, Core.Compiler.IRCode(slots!(ir)))
+  return bindingedges!(ci)
 end
