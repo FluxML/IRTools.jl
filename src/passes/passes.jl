@@ -349,7 +349,124 @@ function handler_stacks(ir::IR, catches)
   return stacks
 end
 
+@static if VERSION >= v"1.11"
+  undefvarerror(name) = UndefVarError(name, :local)
+else
+  undefvarerror(name) = UndefVarError(name)
+end
+
+# The value of the variable called `name`, which may not have been assigned. A call works with
+# any dynamo, unlike a `throw_undef_if_not` expression, and removes `Undefined` from the type.
+checkdef(@specialize(x), name) = x
+checkdef(::Undefined, name) = throw(undefvarerror(name))
+
+readslots(f, x) = nothing
+readslots(f, x::Slot) = (f(x); nothing)
+readslots(f, x::Expr) = isexpr(x, :isdefined) ? nothing : foreach(a -> readslots(f, a), x.args)
+readslots(f, br::Branch) = (readslots(f, br.condition); foreach(a -> readslots(f, a), br.args))
+
+isassign(ex) = isexpr(ex, :(=)) && ex.args[1] isa Slot
+
+# The slots that may be unassigned at the start of each block, leaving out those that every
+# block assigns before reading. `nothing` if there are none.
+function undefslots(ir::IR)
+  catches = Set{Int}(st.expr.args[1] for bb in ir.blocks for st in bb.stmts if isexpr(st.expr, :enter))
+  stacks = isempty(catches) ? Dict{Int,Vector{Int}}() : handler_stacks(ir, catches)
+  undefs = [Set{Slot}() for _ in ir.blocks]
+  exposed = Set{Slot}()
+  # Each edge has the slots assigned and unassigned (by a `slot = undef`) on the way to it.
+  edges = [Tuple{Int,Set{Slot},Set{Slot}}[] for _ in ir.blocks]
+  for b in blocks(ir)
+    set, unset = Set{Slot}(), Set{Slot}()
+    handlers = copy(get(stacks, b.id, Int[]))
+    expose(x) = x in set || push!(exposed, x)
+    assign(x) = (push!(set, x); delete!(unset, x))
+    read(x) = (expose(x); assign(x)) # throws if `x` is unassigned
+    for st in BasicBlock(b).stmts
+      ex = st.expr
+      if isassign(ex)
+        x, val = ex.args
+        readslots(read, val)
+        if val === undef
+          push!(unset, x)
+          delete!(set, x)
+          foreach(h -> push!(undefs[h], x), handlers)
+        else
+          assign(x)
+        end
+      else
+        readslots(read, ex)
+        if isexpr(ex, :enter)
+          push!(handlers, ex.args[1])
+          push!(edges[b.id], (ex.args[1], copy(set), copy(unset)))
+        elseif isexpr(ex, :leave) && !(b.id in catches)
+          foreach(_ -> pop!(handlers), 1:nleave(ex))
+        end
+      end
+    end
+    # Only the first branch is always evaluated.
+    foreach(((i, br),) -> readslots(i == 1 ? read : expose, br), enumerate(branches(b)))
+    foreach(c -> push!(edges[b.id], (c.id, set, unset)), successors(b))
+  end
+  isempty(exposed) && return
+  union!(undefs[1], exposed)
+  worklist = collect(1:length(ir.blocks))
+  while !isempty(worklist)
+    b = pop!(worklist)
+    for (c, set, unset) in edges[b]
+      new = setdiff(intersect(union(undefs[b], unset), exposed), set)
+      issubset(new, undefs[c]) && continue
+      union!(undefs[c], new)
+      push!(worklist, c)
+    end
+  end
+  return undefs
+end
+
+# Check the slots that may be unassigned where they are read, as Julia does implicitly.
+function checkundef!(ir::IR)
+  undefs = undefslots(ir)
+  undefs === nothing && return ir
+  names = ir.meta isa Meta ? ir.meta.code.slotnames : Symbol[]
+  names = Dict(Symbol(:_, i) => name for (i, name) in enumerate(names))
+  function check!(insert, undef, ex)
+    readslots(ex) do x
+      x in undef || return
+      v = insert(xcall(@__MODULE__, :checkdef, x, QuoteNode(get(names, x.id, x.id))))
+      insert(:($x = $v))
+      delete!(undef, x)
+    end
+  end
+  id = 0
+  while (id += 1) <= length(ir.blocks)
+    b, unassigned = block(ir, id), undefs[id]
+    for (v, st) in b
+      ex = st.expr
+      check!(x -> insert!(ir, v, stmt(x, line = st.line)), unassigned, isassign(ex) ? ex.args[2] : ex)
+      isassign(ex) && (ex.args[2] === undef ? push! : delete!)(unassigned, ex.args[1])
+    end
+    for (i, br) in enumerate(branches(b))
+      if i == 1
+        check!(x -> push!(b, x), unassigned, br)
+      else
+        # Only check what this branch reads if the previous ones aren't taken.
+        isread = false
+        readslots(x -> isread |= x in unassigned, br)
+        isread || continue
+        new = block!(ir)
+        append!(branches(new), splice!(branches(b), i:length(branches(b))))
+        all(isconditional, branches(new)) && branch!(new, id + 1)
+        branch!(b, new.id)
+        push!(undefs, unassigned)
+        break
+      end
+    end
+  end
+  return ir
+end
+
 function ssa!(ir::IR)
+  checkundef!(ir)
   current = 1
   defs = Dict(b => Dict{Slot,Any}() for b in 1:length(ir.blocks))
   todo = Dict(b => Dict{Int,Vector{Slot}}() for b in 1:length(ir.blocks))

@@ -519,15 +519,7 @@ end
     ir = @code_ir f_try_catch2(1., false)
     fir = func(ir)
 
-    # This should be @test_throws UndefVarError fir(nothing,42,false)
-    # See TODO in `IRTools.slots!`
-    @test_broken try
-        fir(nothing,42,false)
-        false
-    catch e
-        e isa UndefVarError
-    end
-    @test fir(nothing, 42, false) === IRTools.undef
+    @test_throws UndefVarError fir(nothing, 42, false)
     @test fir(nothing, 42, true) === 84
 
     ir = @code_ir f_try_catch3()
@@ -540,14 +532,7 @@ end
 
     ir = @code_ir f_try_catch4(42, false)
     fir = func(ir)
-    # This should be @test_throws UndefVarError fir(nothing,42,false)
-    @test_broken try
-        fir(nothing, 42, false)
-        false
-    catch e
-        e isa UndefVarError
-    end
-    @test fir(nothing, 42, false) === IRTools.undef
+    @test_throws UndefVarError fir(nothing, 42, false)
     @test fir(nothing, 42, true) === 84
 
     ir = @code_ir f_try_catch5(1, false)
@@ -677,6 +662,101 @@ f_isdefined_arg(x) = @isdefined(x) ? x * 2 : zero(x)
     fir = func(ir)
     @test fir(nothing, 2.) === 4.
     @test passthrough(f_isdefined_arg, 2.) === 4.
+end
+
+# Reading a variable that isn't assigned throws, as in Julia (#185).
+function f_undef(c)
+    if c
+        x = 1
+    end
+    return x + 1
+end
+
+function f_undef_unused(c)
+    if c
+        x = 1
+    end
+    y = x
+    return 3
+end
+
+# On Julia 1.10, `x` is read by the second branch of a block.
+function f_undef_return(c, d)
+    if c
+        x = 1
+    end
+    d || return x
+    return 3
+end
+
+function f_undef_cond(c, d)
+    if c
+        x = true
+    end
+    return d && x ? 1 : 2
+end
+
+# `y` is a new variable in each iteration.
+function f_undef_loop(n)
+    s = 0
+    for i in 1:n
+        local y
+        if i == 1
+            y = 10
+        end
+        s += y
+    end
+    return s
+end
+
+function f_isdefined_loop(n)
+    s = 0
+    for i in 1:n
+        local y
+        if i == 1
+            y = 10
+        end
+        s += @isdefined(y) ? y : 1
+    end
+    return s
+end
+
+# `y` is unassigned by the second iteration, inside the `try`.
+function f_undef_catch(n)
+    s = 0
+    for i in 1:n
+        try
+            local y
+            if i == 1
+                y = 5
+            end
+            i == 3 && error()
+            s += y
+        catch e
+            s += e isa UndefVarError ? 100 : 1000
+        end
+    end
+    return s
+end
+
+@testset "undefined variables" begin
+    result(f, args...) = try f(args...) catch e; e end
+    for (f, args) in [(f_undef, (true,)), (f_undef, (false,)),
+                      (f_undef_unused, (true,)), (f_undef_unused, (false,)),
+                      (f_undef_loop, (1,)), (f_undef_loop, (2,)),
+                      (f_isdefined_loop, (3,)), (f_undef_catch, (3,)),
+                      ((f, (c, d)) for f in (f_undef_return, f_undef_cond)
+                                   for c in (true, false) for d in (true, false))...]
+        # Also compares the name and scope of an `UndefVarError`.
+        @test result(roundtrip, f, args...) == result(f, args...)
+    end
+    @test_throws UndefVarError passthrough(f_undef, false)
+    @test_throws UndefVarError anf(f_undef, false)
+    @test @inferred(roundtrip(f_undef, true)) == 2
+    # Variables that are always assigned aren't checked.
+    ir = @code_ir f_try_catch6(true, 1)
+    @test !any(((_, st),) -> isexpr(st.expr, :call) &&
+                             st.expr.args[1] == GlobalRef(IRTools.Inner, :checkdef), ir)
 end
 
 # Bare symbols in calls resolve in the method's module / the module given to `func`
