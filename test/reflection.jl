@@ -45,3 +45,30 @@ let f3(x) = (y = x + 1; sin(2y)), f4(a, b = 2) = a + b
   @test IRTools.argnames(ir) == [Symbol("#self#"), :x, Symbol("")]
   @test IRTools.argnames(IR()) === nothing
 end
+
+# https://github.com/FluxML/IRTools.jl/issues/184
+module Interpreted
+  Base.Experimental.@compiler_options compile=min optimize=0 infer=false
+  static(x::Vector{T}) where T = T
+  invoked(x) = 2x
+  transformed(x) = (y = 2x; y + 1)
+end
+
+IRTools.@dynamo interpreted_dynamo(a...) = IR(a...)
+
+@testset "Interpreted methods aren't overwritten" begin
+  # The source of a method is only kept uncompressed once it has been interpreted.
+  @test Interpreted.static([1]) == Int
+  @test Interpreted.invoked(1) == 2
+  @test Interpreted.transformed(1) == 3
+  @test only(methods(Interpreted.static)).source isa Core.CodeInfo
+
+  meta(Tuple{typeof(Interpreted.static),Vector{Int}})
+  @test Interpreted.static([1.0]) == Float64
+
+  meta(Tuple{typeof(invoke),typeof(Interpreted.invoked),Type{Tuple{Any}},Int})
+  @test Interpreted.invoked(1.0) == 2.0
+
+  @test interpreted_dynamo(Interpreted.transformed, 1) == 3
+  @test Interpreted.transformed(1.0) == 3.0
+end

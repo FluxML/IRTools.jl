@@ -61,7 +61,8 @@ function meta(T; types = T, world=nothing)
   type_signature, sps, method = last(_methods)
   sps = svec(map(untvar, sps)...)
   mi = Core.Compiler.specialize_method(method, types, sps)
-  ci = hasgenerator(mi) ? get_staged(mi, world) : Base.uncompressed_ast(method)
+  # Once a method has been interpreted, `uncompressed_ast` returns its own `CodeInfo`.
+  ci = hasgenerator(mi) ? get_staged(mi, world) : copy(Base.uncompressed_ast(method))
   Base.Meta.partially_inline!(ci.code, [], method.sig, Any[sps...], 0, 0, :propagate)
   Meta(method, mi, ci, method.nargs, sps)
 end
