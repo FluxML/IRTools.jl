@@ -25,7 +25,39 @@ end
 untvar(t::TypeVar) = t.ub
 untvar(x) = x
 
-const spoofed_world = Ref{Union{Nothing,UInt}}(nothing)
+mutable struct DynamoDependencies
+  world::UInt
+  min_world::UInt
+  max_world::UInt
+  edges::Vector{Any}
+end
+
+DynamoDependencies(world) = DynamoDependencies(world, typemin(UInt), typemax(UInt), Any[])
+
+dynamo_dependencies() = get(task_local_storage(), DynamoDependencies, nothing)
+
+function restrict_worlds!(deps, min_world, max_world)
+  deps.min_world = max(deps.min_world, min_world)
+  deps.max_world = min(deps.max_world, max_world)
+end
+
+function add_missing_edge!(deps, T)
+  @static if isdefined(Core, :methodtable)
+    push!(deps.edges, T, Core.methodtable)
+  else
+    mt = ccall(:jl_method_table_for, Any, (Any,), T)
+    mt === nothing || push!(deps.edges, mt, T)
+  end
+end
+
+codeinfo_edges(ci::CodeInfo) = isdefined(ci, :edges) ? something(ci.edges, ()) : ()
+
+function add_dependencies!(ci::CodeInfo, deps::DynamoDependencies)
+  ci.min_world = max(ci.min_world, deps.min_world)
+  ci.max_world = min(ci.max_world, deps.max_world)
+  isempty(deps.edges) || (ci.edges = Any[codeinfo_edges(ci)..., deps.edges...])
+  return ci
+end
 
 """
     meta(Tuple{...})
@@ -39,25 +71,43 @@ See also [`@meta`](@ref).
     Metadata for gcd(a::T, b::T) where T<:Union{Int128, Int16, Int32, Int64, Int8, UInt128, UInt16, UInt32, UInt64, UInt8} in Base at intfuncs.jl:31
 """
 function meta(T; types = T, world=nothing)
+  deps = dynamo_dependencies()
   if world === nothing
-    # if the user didn't specify a world, use the current world,
-    # or a spoofed world if we're executing a dynamo
-    world = something(spoofed_world[], worldcounter())
+    world = deps === nothing ? worldcounter() : deps.world
   end
+  # Lookups in the generator's world constrain the generated code's validity.
+  deps !== nothing && deps.world != world && (deps = nothing)
   F = T.parameters[1]
   F == typeof(invoke) && return invoke_meta(T; world = world)
   F isa DataType && (F.name.module === Core.Compiler ||
                      F <: Core.Builtin ||
                      F <: Core.Builtin) && return nothing
+  m = lookup_meta(T, types, world, deps)
+  if deps !== nothing && m !== nothing
+    # An invoke can select a different method from dispatch on its actual types.
+    types === T || push!(deps.edges, T)
+    push!(deps.edges, m.instance)
+    restrict_worlds!(deps, m.code.min_world, m.code.max_world)
+    append!(deps.edges, codeinfo_edges(m.code))
+  end
+  return m
+end
+
+function lookup_meta(T, types, world, deps)
   min_world = Ref{UInt}(typemin(UInt))
   max_world = Ref{UInt}(typemax(UInt))
   has_ambig = Ptr{Int32}(C_NULL)  # don't care about ambiguous results
   _methods = Base._methods_by_ftype(T, #=mt=# nothing, #=lim=# -1,
                                     world, #=ambig=# false,
                                     min_world, max_world, has_ambig)
-  _methods === nothing && return nothing
-  _methods isa Bool && return nothing
-  length(_methods) == 0 && return nothing
+  deps === nothing || restrict_worlds!(deps, min_world[], max_world[])
+  if _methods === nothing || _methods isa Bool || isempty(_methods)
+    deps === nothing || add_missing_edge!(deps, T)
+    return nothing
+  end
+  if deps !== nothing && !any(m -> m.fully_covers, _methods)
+    add_missing_edge!(deps, T)
+  end
   type_signature, sps, method = last(_methods)
   sps = svec(map(untvar, sps)...)
   mi = Core.Compiler.specialize_method(method, types, sps)

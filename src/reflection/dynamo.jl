@@ -8,7 +8,7 @@ struct Self end
 const self = Self()
 
 # S -> function signature
-# I -> lambda index
+# I -> generation world and lambda indices
 # T -> environment type
 struct Lambda{S,I,T}
   data::T
@@ -71,26 +71,22 @@ end
 # Used only for its CodeInfo
 dummy(args...) = nothing
 
-function dynamo(cache, world, mod, f, args...)
+function dynamo(cache, world, mod, f, args...; deps = DynamoDependencies(world))
   hasmethod(transform, Tuple{Type{f},map(T -> Type{T}, args)...}; world) ||
     return :(throw(MethodError(methodinstance, args)))
   try
-    # IR lookups use this world; passing it to the transform explicitly would
-    # avoid the need for spoofed_world.
-    spoofed_world[] = world
-    ir = transform(f, args...)::Union{IR,Expr,Nothing}
+    # IR lookups use the generator's world through the scoped dependencies.
+    ir = task_local_storage(() -> transform(f, args...), DynamoDependencies, deps)::Union{IR,Expr,Nothing}
   catch e
     rethrow(CompileError(f, args, e))
-  finally
-    spoofed_world[] = nothing
   end
-  # TODO: update! adds edges to the source method and the globals it uses, but
-  #       we also need the world bounds and edges from every lookup in meta (#193).
   ir isa Expr && return ir
   ir == nothing && return fallthrough(args...)
   ir = lambdaself!(ir)
-  cache[args] = ir
-  ir = lambdalift!(copy(ir), Tuple{f,args...})
+  if any(((_, st),) -> isexpr(st.expr, :lambda), ir)
+    cache[(world, args...)] = ir
+  end
+  ir = lambdalift!(copy(ir), Tuple{f,args...}, (world,))
   if ir.meta isa Meta
     m = ir.meta
     ir = varargs!(m, ir)
@@ -107,12 +103,12 @@ function dynamo(cache, world, mod, f, args...)
   end
   _self = splicearg!(ir)
   prewalk!(x -> x === self ? _self : x, ir)
-  return update!(m.code, ir, mod = mod)
+  return add_dependencies!(update!(m.code, ir, mod = mod), deps)
 end
 
 function dynamo_lambda(cache, world, mod, f::Type{<:Lambda{S,I}}) where {S,I}
-  ir = cache[(S.parameters[2:end]...,)]
-  ir = getlambda(ir, I)
+  ir = cache[(I[1], S.parameters[2:end]...)]
+  ir = getlambda(ir, Base.tail(I))
   ir = lambdalift!(copy(ir), S, I)
   closureargs!(ir)
   m = @meta world dummy(1)
@@ -148,11 +144,20 @@ function dynamo_generator(world::UInt, source, self, args)
     caches[self] = Dict()
   end
 
-  ex = dynamo(cache, world, sourcemodule(source), self, args...)
+  deps = DynamoDependencies(world)
+  ex = dynamo(cache, world, sourcemodule(source), self, args...; deps)
   ex isa Core.CodeInfo && return ex
 
   stub = Core.GeneratedFunctionStub(identity, Core.svec(:methodinstance, :args), Core.svec())
-  stub(world, source, ex)
+  ex = stub(world, source, ex)
+  ex isa Core.CodeInfo && return add_dependencies!(ex, deps)
+  if !isempty(deps.edges) || deps.min_world != typemin(UInt) || deps.max_world != typemax(UInt)
+    # Older stubs return an unlowered lambda. Lower it here to attach its dependencies.
+    mod = Base._which(Tuple{self,args...}; world).method.module
+    ci = Base.Meta.lower(mod, ex)
+    ci isa Core.CodeInfo && return add_dependencies!(ci, deps)
+  end
+  return ex
 end
 
 function dynamo_lambda_generator(world::UInt, source, self, args)
