@@ -233,7 +233,7 @@ function expand!(ir::IR)
         queued[c] || (queued[c] = true; push!(worklist, c))
       end
     end
-    ir.blocks[id] = prewalk(x -> get(spats[id], x, x), ir.blocks[id])
+    ir.blocks[id] = varmap(x -> get(spats[id], x, x), ir.blocks[id])
   end
   return ir
 end
@@ -296,9 +296,9 @@ function prune!(ir::IR)
     isempty(arguments(b)) && continue
     brs = branchesto(b, preds[b.id])
     isempty(brs) && continue
-    # Redundant due to all inputs being the same
-    inputs = [setdiff(in, (a,)) for (a, in) in zip(arguments(b), zip(arguments.(brs)...))]
-    del = findall(x -> length(x) == 1, inputs)
+    # Redundant due to all inputs being identical (literal equality may be world-age sensitive).
+    inputs = [filter(x -> x !== a, incoming) for (a, incoming) in zip(arguments(b), zip(arguments.(brs)...))]
+    del = findall(xs -> !isempty(xs) && all(x -> x === first(xs), xs), inputs)
     rename = Dict(zip(arguments(b)[del], first.(inputs[del])))
     if !isempty(rename)
       deletearg!(b, del, brs)

@@ -61,7 +61,7 @@ end
 
 function slots!(ir::IR)
   splitedges!(ir)
-  slots = Dict()
+  slots = IdDict()
   for b in blocks(ir)
     # Block arguments
     if b.id != 1
@@ -159,7 +159,7 @@ function closureargs!(ir::IR)
   for (i, a) in reverse(collect(enumerate(args)))
     env[a] = pushfirst!(ir, xcall(:getindex, argtuple, i))
   end
-  prewalk!(x -> get(env, x, x), ir)
+  prewalk!(x -> x isa Variable ? get(env, x, x) : x, ir)
   return ir
 end
 
