@@ -75,8 +75,8 @@ function dynamo(cache, world, mod, f, args...)
   hasmethod(transform, Tuple{Type{f},map(T -> Type{T}, args)...}; world) ||
     return :(throw(MethodError(methodinstance, args)))
   try
-    # XXX: @dynamo should pass the world to the transform function, so that any
-    #      IR look-ups are done in the correct world.
+    # IR lookups use this world; passing it to the transform explicitly would
+    # avoid the need for spoofed_world.
     spoofed_world[] = world
     ir = transform(f, args...)::Union{IR,Expr,Nothing}
   catch e
@@ -84,9 +84,8 @@ function dynamo(cache, world, mod, f, args...)
   finally
     spoofed_world[] = nothing
   end
-  # TODO: how to set proper edges on the returned code info? we have to
-  #       propagate the bounds from `methods_by_ftype`, but that lookup is
-  #       done by `IRTools.meta` and is not available here.
+  # TODO: update! adds edges to the source method and the globals it uses, but
+  #       we also need the world bounds and edges from every lookup in meta (#193).
   ir isa Expr && return ir
   ir == nothing && return fallthrough(args...)
   ir = lambdaself!(ir)
