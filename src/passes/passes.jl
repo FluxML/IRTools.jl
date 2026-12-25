@@ -340,6 +340,13 @@ definedness(r) =
 # `enter` token per handler since.
 nleave(ex) = ex.args[1] isa Integer ? ex.args[1] : count(!isnothing, ex.args)
 
+function pophandlers!(handlers, ex, tracked)
+  n = nleave(ex)
+  # Unreachable blocks lack an incoming stack, but may enter handlers locally.
+  tracked || (n = min(n, length(handlers)))
+  foreach(_ -> pop!(handlers), 1:n)
+end
+
 # The stack of active exception handlers on entry to each (reachable) block. This
 # follows the CFG rather than the block order, since a `try` region can have
 # several exits (e.g. an early `return` or `break`), each with its own `leave`.
@@ -357,7 +364,7 @@ function handler_stacks(ir::IR, catches)
         haskey(stacks, ex.args[1]) || (stacks[ex.args[1]] = copy(handlers); push!(queue, ex.args[1]))
         push!(handlers, ex.args[1])
       elseif isexpr(ex, :leave) && !(b.id in catches)
-        foreach(_ -> pop!(handlers), 1:nleave(ex))
+        pophandlers!(handlers, ex, true)
       end
     end
     for c in successors(b)
@@ -420,7 +427,7 @@ function undefslots(ir::IR)
           push!(handlers, ex.args[1])
           push!(edges[b.id], (ex.args[1], copy(set), copy(unset)))
         elseif isexpr(ex, :leave) && !(b.id in catches)
-          foreach(_ -> pop!(handlers), 1:nleave(ex))
+          pophandlers!(handlers, ex, haskey(stacks, b.id))
         end
       end
     end
@@ -592,7 +599,7 @@ function ssa!(ir::IR)
         push!(handlers, ex.args[1])
         catchbranch!(v)
       elseif isexpr(ex, :leave) && !(current in catches)
-        foreach(_ -> pop!(handlers), 1:nleave(ex))
+        pophandlers!(handlers, ex, haskey(stacks, current))
       else
         ir[v] = rename(ex)
       end
