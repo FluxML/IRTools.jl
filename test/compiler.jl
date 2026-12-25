@@ -289,6 +289,76 @@ let
   @test f(6) == 9
 end
 
+# A dynamo's reflected methods determine its validity range and backedges (#193).
+world_method() = 1
+old_world = Base.get_world_counter()
+world_method() = 2
+@test Base.invoke_in_world(old_world, roundtrip, world_method) == 1
+@test roundtrip(world_method) == 2
+@test Base.invoke_in_world(old_world, roundtrip, world_method) == 1
+
+second_method(::Number) = 1
+@dynamo function returns_second(a...)
+  ir = IR(a...)
+  source = IR(typeof(second_method), Int)
+  return!(ir, IRTools.returnvalue(IRTools.blocks(source)[end]))
+end
+@test returns_second(identity, 0) == 1
+second_method(::Number) = 2
+@test returns_second(identity, 0) == 2
+second_method(::Int) = 3
+@test returns_second(identity, 0) == 3
+
+abstract_method(::Int) = 1
+@dynamo function returns_abstract(a...)
+  ir = IR(a...)
+  source = IR(typeof(abstract_method), Number)
+  return!(ir, IRTools.returnvalue(IRTools.blocks(source)[end]))
+end
+@test returns_abstract(identity, 0) == 1
+abstract_method(::Number) = 2
+@test returns_abstract(identity, 0) == 2
+
+invoked_method(::Any) = 1
+invoked_method(::Int) = 2
+@dynamo function returns_invoked(a...)
+  ir = IR(a...)
+  source = IR(typeof(invoke), typeof(invoked_method), Type{Tuple{Number}}, Int)
+  return!(ir, IRTools.returnvalue(IRTools.blocks(source)[end]))
+end
+@test returns_invoked(identity, 0) == 1
+invoked_method(::Number) = 3
+@test returns_invoked(identity, 0) == 3
+
+function missing_method end
+@dynamo function checks_missing(a...)
+  return IR(typeof(missing_method), Int) === nothing ? :(1 + 0) : :(2 + 0)
+end
+@test checks_missing() == 1
+missing_method(::Int) = 1
+@test checks_missing() == 2
+
+nested_method() = 1
+@dynamo nested_roundtrip(a...) = IR(a...)
+@test nested_roundtrip(roundtrip, nested_method) == 1
+nested_method() = 2
+@test nested_roundtrip(roundtrip, nested_method) == 2
+
+lambda_method() = 1
+@dynamo function world_lambda(a...)
+  λ = IR()
+  argument!(λ)
+  return!(λ, IRTools.returnvalue(IRTools.blocks(IR(typeof(lambda_method)))[end]))
+  ir = IR()
+  argument!(ir)
+  return!(ir, Expr(:lambda, λ))
+end
+old_lambda = world_lambda()
+@test old_lambda() == 1
+lambda_method() = 2
+@test world_lambda()() == 2
+@test old_lambda() == 1
+
 anf(f::Core.IntrinsicFunction, args...) = f(args...)
 
 @dynamo function anf(args...)
