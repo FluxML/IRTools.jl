@@ -57,11 +57,10 @@ end
 IRTools.@dynamo interpreted_dynamo(a...) = IR(a...)
 
 @testset "Interpreted methods aren't overwritten" begin
-  # The source of a method is only kept uncompressed once it has been interpreted.
+  # Interpreting a method leaves its source uncompressed (not on Julia 1.10).
   @test Interpreted.static([1]) == Int
   @test Interpreted.invoked(1) == 2
   @test Interpreted.transformed(1) == 3
-  @test only(methods(Interpreted.static)).source isa Core.CodeInfo
 
   meta(Tuple{typeof(Interpreted.static),Vector{Int}})
   @test Interpreted.static([1.0]) == Float64
