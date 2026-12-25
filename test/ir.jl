@@ -164,3 +164,76 @@ let
   @test IRTools.arguments(ir) == [xs[2], y, xs[4]]
   @test IRTools.exprtype.((ir,), IRTools.arguments(ir)) == [Float64, Char, Symbol]
 end
+
+@testset "Flatten nested insertions" begin
+  xcall = IRTools.xcall
+  nested(x) = IRTools.stmt(xcall(:+, xcall(:*, xcall(:+, x, 1), 2), xcall(:-, x, 3)),
+                          type = Int, line = 7)
+
+  function check_insertion(ir, x, anchors, idx, result)
+    vars = keys(IRTools.block(ir, 1))
+    inserted = setdiff(vars, anchors)
+    @test vars == [anchors[1:idx-1]; inserted; anchors[idx:end]]
+    @test length(inserted) == 4
+    if length(inserted) == 4
+      a, b, c, d = inserted
+      @test result == d
+      @test [ir[v].expr for v in inserted] ==
+        [xcall(:+, x, 1), xcall(:*, a, 2), xcall(:-, x, 3), xcall(:+, b, c)]
+      @test all(v -> ir[v].type === Int && ir[v].line == 7, inserted)
+    end
+  end
+
+  for (insert_at, idx) in (
+      ((ir, _, _, st) -> pushfirst!(ir, st), 1),
+      ((ir, _, _, st) -> pushfirst!(IRTools.block(ir, 1), st), 1),
+      ((ir, _, _, st) -> insert!(IRTools.block(ir, 1), 2, st), 2),
+      ((ir, _, v, st) -> insert!(ir, v, st), 1),
+      ((ir, _, v, st) -> IRTools.insertafter!(IRTools.block(ir, 1), v, st), 2),
+      ((ir, x, _, st) -> IRTools.insertafter!(ir, x, st), 1))
+    ir = IR()
+    x = IRTools.argument!(ir)
+    a = push!(ir, xcall(:identity, x))
+    b = push!(ir, xcall(:identity, a))
+    result = insert_at(ir, x, a, nested(x))
+    check_insertion(ir, x, [a, b], idx, result)
+  end
+
+  for (insert_at, idx, late) in ((insert!, 1, false), (insert!, 1, true),
+                                (IRTools.insertafter!, 2, false),
+                                ((p, _, st) -> pushfirst!(p, st), 1, false))
+    ir = IR()
+    x = IRTools.argument!(ir)
+    a = push!(ir, xcall(:identity, x))
+    b = push!(ir, xcall(:identity, a))
+    p = IRTools.Pipe(ir)
+    result = nothing
+    for (v, _) in p
+      if v === (late ? b : a)
+        result = insert_at(p, a, nested(x))
+      end
+    end
+    out = IRTools.finish(p)
+    anchors = IRTools.substitute.((p,), [a, b])
+    check_insertion(out, IRTools.substitute(p, x), anchors, idx, IRTools.substitute(p, result))
+    @test out[anchors[2]].expr == xcall(:identity, anchors[1])
+  end
+
+  let ir = IR()
+    foreign = Expr(:foreigncall, xcall(:tuple, QuoteNode(:f), :lib), Int,
+                   Core.svec(), 0, QuoteNode(:ccall))
+    v = pushfirst!(ir, xcall(:identity, foreign))
+    @test length(ir) == 2
+    a = first(keys(ir))
+    @test ir[a].expr == foreign
+    @test ir[v].expr == xcall(:identity, a)
+  end
+
+  let ir = IR()
+    IRTools.argument!(ir)
+    trace = IRTools.argument!(ir)
+    pushfirst!(ir, xcall(:tuple, xcall(:push!, trace, 1), xcall(:push!, trace, 2)))
+    IRTools.return!(ir, trace)
+    @test IRTools.evalir(ir, nothing, Int[]) == [1, 2]
+  end
+end
