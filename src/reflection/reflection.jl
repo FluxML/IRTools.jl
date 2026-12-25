@@ -21,9 +21,58 @@ function Base.show(io::IO, meta::Meta)
   print(io, meta.method)
 end
 
-# Workaround for what appears to be a Base bug
-untvar(t::TypeVar) = t.ub
-untvar(x) = x
+struct UnboundStaticParameter
+  index::Int
+end
+
+function walk_code(f, x)
+  prewalk(x) do x
+    if x isa Core.ReturnNode && isdefined(x, :val)
+      Core.ReturnNode(walk_code(f, x.val))
+    elseif x isa Core.GotoIfNot
+      Core.GotoIfNot(walk_code(f, x.cond), x.dest)
+    elseif isdefined(Core, :EnterNode) && x isa Core.EnterNode && isdefined(x, :scope)
+      Core.EnterNode(x.catch_dest, walk_code(f, x.scope))
+    else
+      f(x)
+    end
+  end
+end
+
+function inline_sparams!(code, sig, sps)
+  unbound = any(p -> p isa TypeVar, sps)
+  if unbound
+    # Keep undefined parameters out of partially_inline!'s value substitution,
+    # but pass their TypeVars for instantiation of foreigncall/cfunction types.
+    for i in eachindex(code)
+      code[i] = walk_code(code[i]) do x
+        if isexpr(x, :isdefined) && isexpr(x.args[1], :static_parameter) &&
+           sps[x.args[1].args[1]] isa TypeVar
+          false
+        elseif isexpr(x, :static_parameter) && sps[x.args[1]] isa TypeVar
+          UnboundStaticParameter(x.args[1])
+        else
+          x
+        end
+      end
+    end
+  end
+  Base.Meta.partially_inline!(code, [], sig, Any[sps...], 0, 0, :propagate)
+  if unbound
+    for i in eachindex(code)
+      code[i] = walk_code(x -> x isa UnboundStaticParameter ? Expr(:static_parameter, x.index) : x, code[i])
+    end
+  end
+  return code
+end
+
+function throw_undefined_sparam(name)
+  @static if hasfield(UndefVarError, :scope)
+    throw(UndefVarError(name, :static_parameter))
+  else
+    throw(UndefVarError(name))
+  end
+end
 
 const spoofed_world = Ref{Union{Nothing,UInt}}(nothing)
 
@@ -59,11 +108,19 @@ function meta(T; types = T, world=nothing)
   _methods isa Bool && return nothing
   length(_methods) == 0 && return nothing
   type_signature, sps, method = last(_methods)
-  sps = svec(map(untvar, sps)...)
+  # For invoke, the declared signature selects the method but the actual types
+  # determine its static parameters.
+  if types !== T
+    sps = ccall(:jl_type_intersection_with_env, Any, (Any, Any), types, method.sig)[2]
+  end
+  if !Base.isdispatchtuple(types)
+    # For abstract signatures the upper bound approximates an unknown runtime value.
+    sps = svec(map(p -> p isa TypeVar ? p.ub : p, sps)...)
+  end
   mi = Core.Compiler.specialize_method(method, types, sps)
   # Once a method has been interpreted, `uncompressed_ast` returns its own `CodeInfo`.
   ci = hasgenerator(mi) ? get_staged(mi, world) : copy(Base.uncompressed_ast(method))
-  Base.Meta.partially_inline!(ci.code, [], method.sig, Any[sps...], 0, 0, :propagate)
+  inline_sparams!(ci.code, method.sig, sps)
   Meta(method, mi, ci, method.nargs, sps)
 end
 
