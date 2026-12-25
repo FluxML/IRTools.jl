@@ -718,12 +718,22 @@ push!(b::Block, x) = push!(b, Statement(x))
 
 push!(b::Block, x::Variable) = x
 
-# TODO make this work on nested Exprs.
+should_flatten(x) = x isa Expr && !isexpr(x, :foreigncall) && any(a -> a isa Expr, x.args)
+should_flatten(x::Statement) = should_flatten(x.expr)
+
 # `idx` bounds the loop below; without `@specialize` (`Inner` is `@nospecialize`d) its
 # iterations are dynamically dispatched.
 function insert!(b::Block, @specialize(idx::Integer), x)
+  st = Statement(x)
+  if should_flatten(st)
+    ndefs = length(b.ir.defs)
+    flat = applyex(st) do ex
+      insert!(b, idx + length(b.ir.defs) - ndefs, Statement(st, expr = ex))
+    end
+    return insert!(b, idx + length(b.ir.defs) - ndefs, flat)
+  end
   vs = stmtvars(b)
-  insert!(BasicBlock(b).stmts, idx, Statement(x))
+  insert!(BasicBlock(b).stmts, idx, st)
   push!(b.ir.defs, (b.id, idx))
   insert!(vs, idx, length(b.ir.defs))
   for i = idx+1:length(vs)
@@ -1004,7 +1014,7 @@ function insert!(p::Pipe, v, x; after = false)
   v′ = substitute(p, v)
   x = substitute(p, x)
   tmp = var!(p)
-  if islastdef(p.to, v′) # we can make this case efficient by renumbering
+  if islastdef(p.to, v′) && (after || !should_flatten(x)) # we can make this case efficient by renumbering
     if after
       substitute!(p, tmp, push!(p.to, x))
     else
