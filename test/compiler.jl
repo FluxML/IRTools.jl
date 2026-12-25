@@ -738,6 +738,51 @@ end
     @test IR(meta(Tuple{typeof(Base.Partr.multiq_size), Int8})) isa IR
 end
 
+function f_try_unreachable_leave(f, x, io)
+    try
+        return f(x)
+    catch
+        rethrow()
+    finally
+        println(io)
+    end
+end
+
+@testset "try with unreachable leave" begin
+    fir = func(IR(typeof(f_try_unreachable_leave), Any, Any, IO))
+    f = x -> x > 0 ? x : error("negative")
+    io = IOBuffer()
+    @test Base.invokelatest(fir, nothing, f, 4, io) == 4
+    @test String(take!(io)) == "\n"
+    @test_throws ErrorException Base.invokelatest(fir, nothing, f, -1, io)
+    @test String(take!(io)) == "\n"
+
+    # Block 3 leaves both handlers, but only the inner one was entered locally.
+    ir = IR()
+    argument!(ir)
+    return!(ir, nothing)
+    b2 = block!(ir)
+    outer = push!(b2, Expr(:enter, 5))
+    branch!(b2, 3)
+    b3 = block!(ir)
+    x = IRTools.Slot(:x)
+    push!(b3, Expr(:(=), x, 1))
+    inner = push!(b3, Expr(:enter, 4))
+    @static if VERSION < v"1.11"
+        push!(b3, Expr(:leave, 2))
+    else
+        push!(b3, Expr(:leave, inner, outer))
+    end
+    push!(b3, Expr(:(=), x, IRTools.undef))
+    return!(b3, nothing)
+    return!(block!(ir), x)
+    return!(block!(ir), nothing)
+
+    @test x ∉ IRTools.Inner.undefslots(ir)[4]
+    IRTools.ssa!(ir)
+    @test [st.expr.args for (_, st) in b3 if isexpr(st.expr, :catch)] == [[4, 1]]
+end
+
 # `@isdefined` on a conditionally-defined local. SSA conversion turns the slot into
 # a block argument carrying `Undefined()` when unassigned, so `isdefined` must test
 # for that rather than substituting the slot's value (which is always "defined").
