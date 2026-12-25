@@ -1,21 +1,18 @@
-function fixup_blocks!(ir, n)
-  last = length(blocks(ir))
-  for bl in blocks(ir), i = 1:length(branches(bl))
-    br = branches(bl)[i]
-    if br.block > last
-      branches(bl)[i] = Branch(br, block = br.block + n - 1)
-    end
+function offset_handler(ex, after, offset)
+  offset == 0 && return ex
+  if (isexpr(ex, :enter) || isexpr(ex, :catch)) && ex.args[1] > after
+    return Expr(ex.head, ex.args[1] + offset, ex.args[2:end]...)
   end
+  return ex
 end
 
 function inlinehere!(ir, line, source, args...)
-  source = merge_returns!(copy(source)) # TODO preserve type info
   offset = length(blocks(ir.to))-1
   env = Dict()
   retvalue = nothing
   rename(x::Variable) = env[x]
   rename(x::Expr) = Expr(x.head, rename.(x.args)...)
-  rename(x::Statement) = stmt(x; expr=rename(x.expr), line=line)
+  rename(x::Statement) = stmt(x; expr=rename(offset_handler(x.expr, 0, offset)), line=line)
   rename(x) = x
   for (name, arg) in zip(arguments(source), args)
     env[name] = arg
@@ -65,19 +62,20 @@ julia> inline(ir, var(4), @code_ir(max(1,1)))
 ```
 """
 function inline(ir::IR, loc::Variable, source::IR)
+  # Include the block that merge_returns! may add when shifting caller targets.
+  source = merge_returns!(copy(source)) # TODO preserve type info
+  offset = length(blocks(source)) - 1
+  startblock = haskey(ir, loc) ? block(ir, loc).id : length(blocks(ir))
   pr = Pipe(ir)
-  startblock = 0
   branches(pr) do br
-    if startblock != 0 && br.block > startblock
-      Branch(br, block = br.block + length(blocks(source)) - 1)
+    if br.block > startblock
+      Branch(br, block = br.block + offset)
     else
       return br
     end
   end
   for (v, st) in pr
     if v === loc
-      startblock = length(blocks(pr.to))
-      fixup_blocks!(pr.to, length(blocks(source)))
       # TODO: when inlining, we set all statements from source
       # ....  at the line from loc. Ideally, we use the `inlined_at` field.
       line = ir[loc].line
@@ -85,6 +83,9 @@ function inline(ir::IR, loc::Variable, source::IR)
       delete!(pr, v)
       v′ = inlinehere!(pr, line, source, ex.args...)
       substitute!(pr, v, substitute(pr, v′))
+    else
+      ex = offset_handler(st.expr, startblock, offset)
+      ex === st.expr || (pr[v] = stmt(st, expr = ex))
     end
   end
   return finish(pr)

@@ -111,6 +111,74 @@ let
   @test Base.invokelatest(f, nothing, -2) == foo2(-2)
 end
 
+function inline_catches_inner(x)
+  y = 0
+  try
+    y = 2x
+    x > 0 || error("negative")
+    return x
+  catch
+    return y
+  end
+end
+
+function inline_caller(x)
+  x > 100 && return 0
+  return inline_catches_inner(x) + 1
+end
+
+inline_branch(x) = x > 0 ? x : -x
+
+function inline_catches_outer(x)
+  y = 0
+  try
+    y = inline_branch(x)
+    y > 3 && error("big")
+    return y + 1
+  catch
+    return -y
+  end
+end
+
+function inline_catches_later(x)
+  y = inline_branch(x)
+  try
+    y > 3 && error("big")
+    return y + 1
+  catch
+    return -1
+  end
+end
+
+@testset "Inline exception handlers" begin
+  handler_targets(ir) = [st.expr.args[1] for (_, st) in ir
+                        if IRTools.isexpr(st.expr, :enter) || IRTools.isexpr(st.expr, :catch)]
+  for (caller, callee) in ((inline_caller, inline_catches_inner),
+                          (inline_catches_outer, inline_branch),
+                          (inline_catches_later, inline_branch))
+    ir1, ir2 = IR(typeof(caller), Int), IR(typeof(callee), Int)
+    inline_at = findfirst(ir1) do (_, st)
+      IRTools.isexpr(st.expr, :call) &&
+        st.expr.args[1] == GlobalRef(@__MODULE__, nameof(callee))
+    end
+    @test inline_at !== nothing
+    ir = IRTools.inline(ir1, inline_at, ir2)
+    start = IRTools.block(ir1, inline_at).id
+    offset = length(IRTools.blocks(ir)) - length(IRTools.blocks(ir1))
+    expected = [t > start ? t + offset : t for t in handler_targets(ir1)]
+    append!(expected, handler_targets(ir2) .+ (start - 1))
+    actual = sort!(handler_targets(ir))
+    @test actual == sort!(expected)
+    # A bad handler target can make the generated code loop.
+    if actual == expected
+      f = IRTools.func(ir)
+      for x in (-5, 1, 200)
+        @test Base.invokelatest(f, caller, x) == caller(x)
+      end
+    end
+  end
+end
+
 # literals aren't looked up in the variable map, so `get` isn't compiled per literal type
 let
   ir = IR()
