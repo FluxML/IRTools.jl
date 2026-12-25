@@ -1,6 +1,5 @@
 import Base: show
 
-# TODO: real expression printing
 function Base.show(io::IO, x::Variable)
   bs = get(io, :bindings, Dict())
   haskey(bs, x) ? print(io, bs[x]) : print(io, "%", x.id)
@@ -121,7 +120,6 @@ end
 
 function print_stmt(io::IO, ::Val{:lambda}, ex)
   print(io, "λ :")
-  # printargs(io, ex.args[2:end])
   io = IOContext(io, :indent   => get(io, :indent, 0)+2,
                      :bindings => lambdacx(io, ex))
   println(io)
