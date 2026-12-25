@@ -157,12 +157,32 @@ domorder!(ir::IR, start = 1) = permute!(ir, domorder(ir, start, full = true))
 
 function verify(ir::IR)
   @assert issorted(domorder(ir)) "Blocks are not in domtree order."
-  doms = dominators(ir)
-  # TODO check definitions within a block
-  for (b, ds) in doms
-    defs = union(definitions.(ds)...)
-    for x in setdiff(usages(b), defs)
-      error("Variable $x in block $(b.id) is not defined.")
+  cfg = CFG(ir)
+  # Include exceptional control flow when checking definitions in handlers.
+  for b in blocks(ir), (_, st) in b
+    ex = st.expr
+    if isexpr(ex, :enter) || isexpr(ex, :catch)
+      target = ex.args[1]
+      target > 0 && target ∉ cfg[b.id] && push!(cfg[b.id], target)
+    end
+  end
+  doms = dominators(cfg)
+  for b in blocks(ir)
+    defs = Set{Variable}(arguments(b))
+    for d in doms[b.id]
+      d == b.id || union!(defs, definitions(block(ir, d)))
+    end
+    check(ex) = prewalk(ex) do x
+      x isa IR && return nothing # Nested IR has its own variable namespace.
+      x isa Variable && x ∉ defs && error("Variable $x in block $(b.id) is not defined.")
+      return x
+    end
+    for (v, st) in b
+      check(st.expr)
+      push!(defs, v)
+    end
+    for br in branches(b)
+      check(br)
     end
   end
   return
