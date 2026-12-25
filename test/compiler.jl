@@ -22,6 +22,34 @@ f_returnnode(::T) where {T} = T
 f_gotoifnot(::Val{x}) where {x} = x ? 1 : 0
 @test passthrough(f_gotoifnot, Val(true)) == 1
 
+# Constants whose hash methods were defined after the dynamo (#204).
+@dynamo function late_hash_lambda(a...)
+  λ = IRTools.expand!(IR(a...))
+  ir = IR()
+  argument!(ir)
+  return!(ir, Expr(:lambda, λ))
+end
+
+struct LateHashReal <: Real end
+Base.hash(::LateHashReal, h::UInt) = hash(:LateHashReal, h)
+@eval f_late_hash(x) = x * (identity($(LateHashReal())); 2.0)
+@eval f_late_hash_return() = $(LateHashReal())
+@eval f_late_hash_branch(c) = identity(c ? $(LateHashReal()) : 1)
+@eval f_late_hash_expand(c, x) = c ? identity(($(LateHashReal()), x)) : x
+f_equal_constants(c) = identity(c ? 1 : 1.0)
+
+@testset "Constants with newer hash methods" begin
+  @test roundtrip(f_late_hash, 1.0) == 2.0
+  @test roundtrip(f_late_hash_return) === LateHashReal()
+  @test roundtrip(f_late_hash_branch, true) === LateHashReal()
+  @test roundtrip(f_late_hash_branch, false) === 1
+  λ = late_hash_lambda(f_late_hash_expand, true, 1)
+  @test λ(true, 1) === (LateHashReal(), 1)
+  @test λ(false, 1) === 1
+  @test roundtrip(f_equal_constants, true) === 1
+  @test roundtrip(f_equal_constants, false) === 1.0
+end
+
 # Unbound static parameters have no runtime value (#187).
 f_sparam_defined(::Union{T,Nothing}) where T = @isdefined(T)
 f_sparam_read(::Union{T,Nothing}) where T = T

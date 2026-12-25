@@ -21,7 +21,7 @@ end
 unvars(ex) = prewalk(x -> x isa Variable ? SSAValue(x.id) : x, ex)
 
 function IRCode(ir::IR)
-  defs = Dict()
+  defs = IdDict()
   stmts, types, lines = [], [], Int32[]
   index = Int[]
   for b in IRTools.blocks(ir)
@@ -158,7 +158,8 @@ function IR(ci::CodeInfo, nargs::Integer; meta = nothing, slots = true)
     ci.codelocs, map(li -> LineInfoNode(li.file, li.line), ci.linetable)
   end
   ir = IR(linetable, meta = meta)
-  _rename = Dict()
+  # Avoid calling user-defined hash and equality methods on constants in generated code.
+  _rename = IdDict()
   rename(ex, line) = prewalk(ex) do x
     haskey(_rename, x) && return _rename[x]
     x isa Core.SlotNumber && return Inner.Slot(slotname(ci, x))
