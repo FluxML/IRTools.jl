@@ -59,7 +59,6 @@ function splitedges!(ir::IR)
   return ir
 end
 
-# TODO: handle undef arguments properly.
 function slots!(ir::IR)
   splitedges!(ir)
   slots = Dict()

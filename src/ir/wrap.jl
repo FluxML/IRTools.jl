@@ -4,7 +4,7 @@ using MacroTools: isexpr, prewalk
 
 using ..Inner, ..IRTools
 import ..Inner: IR, Variable, Statement, Branch, BasicBlock, Meta, block!,
-  unreachable, varmap, argument!, branch!, return!, LineInfoNode, predecessorids
+  undef, unreachable, varmap, argument!, branch!, return!, LineInfoNode, predecessorids
 import Core: CodeInfo, GotoNode, SSAValue
 import Core.Compiler: IRCode, CFG, GotoIfNot, ReturnNode, StmtRange
 
@@ -135,7 +135,7 @@ end
 # TODO more informative names, while avoiding clashes.
 slotname(ci, s) = Symbol(:_, s.id)
 
-function IR(ci::CodeInfo, nargs::Integer; meta = nothing)
+function IR(ci::CodeInfo, nargs::Integer; meta = nothing, slots = true)
   bs = blockstarts(ci)
   codelocs, linetable = @static if VERSION ≥ v"1.12.0-DEV.173"
     def = isnothing(meta) ? :var"n/a" : meta.instance
@@ -175,7 +175,8 @@ function IR(ci::CodeInfo, nargs::Integer; meta = nothing)
     insorted(i, bs) && block!(ir)
     ex = ci.code[i]
     if ex isa Core.NewvarNode
-      continue
+      # Variables local to a loop are unassigned again in each iteration.
+      slots || push!(ir, Expr(:(=), rename(ex.slot), undef))
     elseif @static if isdefined(Core.IR, :EnterNode); ex isa Core.IR.EnterNode else isexpr(ex, :enter) end
       catch_dest = @static if isdefined(Core.IR, :EnterNode)
           ex.catch_dest
@@ -213,7 +214,7 @@ function IR(ci::CodeInfo, nargs::Integer; meta = nothing)
 end
 
 function IR(meta::Meta; slots = false, prune = true)
-  ir = IR(meta.code, meta.nargs, meta = meta)
+  ir = IR(meta.code, meta.nargs, meta = meta, slots = slots)
   slots && return ir
   ir = IRTools.ssa!(ir)
   if prune
