@@ -22,6 +22,44 @@ f_returnnode(::T) where {T} = T
 f_gotoifnot(::Val{x}) where {x} = x ? 1 : 0
 @test passthrough(f_gotoifnot, Val(true)) == 1
 
+# Unbound static parameters have no runtime value (#187).
+f_sparam_defined(::Union{T,Nothing}) where T = @isdefined(T)
+f_sparam_read(::Union{T,Nothing}) where T = T
+f_sparam_guard(::Union{T,Nothing}, ::S) where {T,S} = @isdefined(T) ? (T, S) : (nothing, S)
+f_sparam_call(::Union{T,Nothing}) where T<:Integer = zero(T)
+f_sparam_branch(::Union{Val{B},Nothing}) where B = B ? 1 : 0
+f_sparam_varargs(xs::T...) where T = T
+f_sparam_type(::Type{T}) where T = T
+
+@testset "Unbound static parameters" begin
+  @test IRTools.Inner.isunbound_sparam(meta(Tuple{typeof(f_sparam_read),Nothing}).sparams[1])
+  @test roundtrip(f_sparam_defined, nothing) === false
+  @test roundtrip(f_sparam_defined, 1) === true
+  @test roundtrip(f_sparam_read, 1) === Int
+  @test_throws UndefVarError roundtrip(f_sparam_read, nothing)
+  @test roundtrip(f_sparam_guard, nothing, 1) === (nothing, Int)
+  @test roundtrip(f_sparam_guard, 1.0, 1) === (Float64, Int)
+  @test_throws UndefVarError roundtrip(f_sparam_call, nothing)
+  @test_throws UndefVarError roundtrip(f_sparam_branch, nothing)
+  @test roundtrip(f_sparam_branch, Val(true)) == 1
+  @test_throws UndefVarError roundtrip(f_sparam_varargs)
+  @test roundtrip(f_sparam_varargs, 1, 2) === Int
+  @test roundtrip(invoke, f_sparam_read, Tuple{Any}, 1) === Int
+  @test_throws UndefVarError roundtrip(invoke, f_sparam_read, Tuple{Any}, nothing)
+  @test meta(Tuple{typeof(f_sparam_read),Number}).sparams[1] === Number
+  @test roundtrip(f_sparam_type, Int) === Int
+  @test meta(Tuple{typeof(f_sparam_type),Type{Int}}).sparams[1] === Int
+  value = Core.svec(Int, false)
+  @test IRTools.Inner.normalize_sparam(value, false) === value
+  @test !IRTools.Inner.isunbound_sparam(value)
+  if IRTools.Inner.wrapped_sparams
+    tv = TypeVar(:T, Int, Int)
+    @test IRTools.Inner.normalize_sparam(Core.svec(tv, true), false) === Int
+    @test IRTools.Inner.isunbound_sparam(Core.svec(tv, false))
+    @test !IRTools.Inner.isunbound_sparam(tv)
+  end
+end
+
 # `invoke` shifts the slots of the invoked method, including those used
 # directly by `return` and `goto ... if not` (#126).
 f_invoke_id(x) = x

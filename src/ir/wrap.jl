@@ -159,9 +159,13 @@ function IR(ci::CodeInfo, nargs::Integer; meta = nothing, slots = true)
   end
   ir = IR(linetable, meta = meta)
   _rename = Dict()
-  rename(ex) = prewalk(ex) do x
+  rename(ex, line) = prewalk(ex) do x
     haskey(_rename, x) && return _rename[x]
     x isa Core.SlotNumber && return Inner.Slot(slotname(ci, x))
+    if meta isa Meta && isexpr(x, :static_parameter) && Inner.isunbound_sparam(meta.sparams[x.args[1]])
+      name = Inner.sparam_name(meta.method.sig, x.args[1])
+      return push!(ir, IRTools.stmt(IRTools.xcall(Inner, :throw_undefined_sparam, QuoteNode(name)), line = line))
+    end
     return x
   end
   for i = 1:nargs
@@ -174,9 +178,10 @@ function IR(ci::CodeInfo, nargs::Integer; meta = nothing, slots = true)
   for i = 1:length(ci.code)
     insorted(i, bs) && block!(ir)
     ex = ci.code[i]
+    line = codelocs[i]
     if ex isa Core.NewvarNode
       # Variables local to a loop are unassigned again in each iteration.
-      slots || push!(ir, Expr(:(=), rename(ex.slot), undef))
+      slots || push!(ir, Expr(:(=), rename(ex.slot, line), undef))
     elseif @static if isdefined(Core.IR, :EnterNode); ex isa Core.IR.EnterNode else isexpr(ex, :enter) end
       catch_dest = @static if isdefined(Core.IR, :EnterNode)
           ex.catch_dest
@@ -184,16 +189,16 @@ function IR(ci::CodeInfo, nargs::Integer; meta = nothing, slots = true)
           ex.args[1]
       end
     enter_expr = Expr(:enter, findfirst(==(catch_dest), bs)+1)
-      isdefined(ex, :scope) && push!(enter_expr.args, rename(ex.scope))
+      isdefined(ex, :scope) && push!(enter_expr.args, rename(ex.scope, line))
       _rename[Core.SSAValue(i)] = push!(ir, enter_expr)
     elseif ex isa GotoNode
       branch!(ir, findfirst(==(ex.label), bs)+1)
     elseif isgotoifnot(ex)
       cond, dest = destruct_gotoifnot(ex)
       branch!(ir, findfirst(==(dest), bs)+1,
-              unless = rename(cond))
+              unless = rename(cond, line))
     elseif isreturn(ex)
-      return!(ir, rename(retval(ex)))
+      return!(ir, rename(retval(ex), line))
     elseif ex isa GlobalRef && VERSION >= v"1.12.0-DEV.173"
       # As of Julia 1.12, lowering hoists the callee of a call into its own
       # statement (e.g. `%4 = Main.:*; %5 = (%4)(%2, %3)`). Inline such bare
@@ -207,7 +212,7 @@ function IR(ci::CodeInfo, nargs::Integer; meta = nothing, slots = true)
       # without terminating on Julia 1.10).
       _rename[Core.SSAValue(i)] = ex
     else
-      _rename[Core.SSAValue(i)] = push!(ir, IRTools.stmt(rename(ex), line = codelocs[i]))
+      _rename[Core.SSAValue(i)] = push!(ir, IRTools.stmt(rename(ex, line), line = line))
     end
   end
   return ir

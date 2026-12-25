@@ -21,9 +21,91 @@ function Base.show(io::IO, meta::Meta)
   print(io, meta.method)
 end
 
-# Workaround for what appears to be a Base bug
-untvar(t::TypeVar) = t.ub
-untvar(x) = x
+struct UnboundStaticParameter
+  index::Int
+end
+
+# Julia 1.15 changed uncertain method-match values from TypeVars to
+# svec(value, constrained). Probe an unbound match to detect the encoding.
+const wrapped_sparams = let
+  _, env = ccall(:jl_type_intersection_with_env, Any, (Any, Any),
+                 Tuple{Nothing}, Tuple{Union{Nothing,T}} where T)
+  !isempty(env) && env[1] isa Core.SimpleVector
+end
+
+is_sparam_marker(p) = p isa Core.SimpleVector && length(p) == 2 &&
+                      p[2] isa Bool && Base.has_free_typevars(p[1])
+
+is_pinned_sparam(p) = p[2] && p[1] isa TypeVar && p[1].lb === p[1].ub
+
+function normalize_sparam(p, abstract_sig)
+  if wrapped_sparams && is_sparam_marker(p)
+    value = p[1]
+    is_pinned_sparam(p) && return value.lb
+    abstract_sig && return value isa TypeVar ? value.ub : value
+  elseif !wrapped_sparams && abstract_sig && p isa TypeVar
+    return p.ub
+  end
+  return p
+end
+
+isunbound_sparam(p) = wrapped_sparams ? is_sparam_marker(p) && !is_pinned_sparam(p) : p isa TypeVar
+
+function sparam_name(sig, index)
+  for _ in 1:(index-1)
+    sig = sig.body
+  end
+  return sig.var.name
+end
+
+function walk_code(f, x)
+  prewalk(x) do x
+    if x isa Core.ReturnNode && isdefined(x, :val)
+      Core.ReturnNode(walk_code(f, x.val))
+    elseif x isa Core.GotoIfNot
+      Core.GotoIfNot(walk_code(f, x.cond), x.dest)
+    elseif isdefined(Core, :EnterNode) && x isa Core.EnterNode && isdefined(x, :scope)
+      Core.EnterNode(x.catch_dest, walk_code(f, x.scope))
+    else
+      f(x)
+    end
+  end
+end
+
+function inline_sparams!(code, sig, sps)
+  unbound = any(isunbound_sparam, sps)
+  if unbound
+    # Keep undefined parameters out of partially_inline!'s value substitution,
+    # but retain their type information for foreigncall/cfunction instantiation.
+    for i in eachindex(code)
+      code[i] = walk_code(code[i]) do x
+        if isexpr(x, :isdefined) && isexpr(x.args[1], :static_parameter) &&
+           isunbound_sparam(sps[x.args[1].args[1]])
+          false
+        elseif isexpr(x, :static_parameter) && isunbound_sparam(sps[x.args[1]])
+          UnboundStaticParameter(x.args[1])
+        else
+          x
+        end
+      end
+    end
+  end
+  Base.Meta.partially_inline!(code, [], sig, Any[sps...], 0, 0, :propagate)
+  if unbound
+    for i in eachindex(code)
+      code[i] = walk_code(x -> x isa UnboundStaticParameter ? Expr(:static_parameter, x.index) : x, code[i])
+    end
+  end
+  return code
+end
+
+function throw_undefined_sparam(name)
+  @static if hasfield(UndefVarError, :scope)
+    throw(UndefVarError(name, :static_parameter))
+  else
+    throw(UndefVarError(name))
+  end
+end
 
 mutable struct DynamoDependencies
   world::UInt
@@ -109,11 +191,21 @@ function lookup_meta(T, types, world, deps)
     add_missing_edge!(deps, T)
   end
   type_signature, sps, method = last(_methods)
-  sps = svec(map(untvar, sps)...)
-  mi = Core.Compiler.specialize_method(method, types, sps)
+  # For invoke, the declared signature selects the method but the actual types
+  # determine its static parameters.
+  if types !== T
+    sps = ccall(:jl_type_intersection_with_env, Any, (Any, Any), types, method.sig)[2]
+  end
+  raw_sps = sps
+  abstract_sig = !Base.isdispatchtuple(types)
+  if wrapped_sparams || abstract_sig
+    sps = svec(map(p -> normalize_sparam(p, abstract_sig), sps)...)
+  end
+  # Julia's method instance needs the original uncertainty markers.
+  mi = Core.Compiler.specialize_method(method, types, wrapped_sparams ? raw_sps : sps)
   # Once a method has been interpreted, `uncompressed_ast` returns its own `CodeInfo`.
   ci = hasgenerator(mi) ? get_staged(mi, world) : copy(Base.uncompressed_ast(method))
-  Base.Meta.partially_inline!(ci.code, [], method.sig, Any[sps...], 0, 0, :propagate)
+  inline_sparams!(ci.code, method.sig, sps)
   Meta(method, mi, ci, method.nargs, sps)
 end
 
