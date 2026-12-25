@@ -162,8 +162,8 @@ function IR(ci::CodeInfo, nargs::Integer; meta = nothing, slots = true)
   rename(ex, line) = prewalk(ex) do x
     haskey(_rename, x) && return _rename[x]
     x isa Core.SlotNumber && return Inner.Slot(slotname(ci, x))
-    if meta isa Meta && isexpr(x, :static_parameter) && meta.sparams[x.args[1]] isa TypeVar
-      name = meta.sparams[x.args[1]].name
+    if meta isa Meta && isexpr(x, :static_parameter) && Inner.isunbound_sparam(meta.sparams[x.args[1]])
+      name = Inner.sparam_name(meta.method.sig, x.args[1])
       return push!(ir, IRTools.stmt(IRTools.xcall(Inner, :throw_undefined_sparam, QuoteNode(name)), line = line))
     end
     return x

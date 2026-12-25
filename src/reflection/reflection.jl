@@ -25,6 +25,39 @@ struct UnboundStaticParameter
   index::Int
 end
 
+# Julia 1.15 changed uncertain method-match values from TypeVars to
+# svec(value, constrained). Probe an unbound match to detect the encoding.
+const wrapped_sparams = let
+  _, env = ccall(:jl_type_intersection_with_env, Any, (Any, Any),
+                 Tuple{Nothing}, Tuple{Union{Nothing,T}} where T)
+  !isempty(env) && env[1] isa Core.SimpleVector
+end
+
+is_sparam_marker(p) = p isa Core.SimpleVector && length(p) == 2 &&
+                      p[2] isa Bool && Base.has_free_typevars(p[1])
+
+is_pinned_sparam(p) = p[2] && p[1] isa TypeVar && p[1].lb === p[1].ub
+
+function normalize_sparam(p, abstract_sig)
+  if wrapped_sparams && is_sparam_marker(p)
+    value = p[1]
+    is_pinned_sparam(p) && return value.lb
+    abstract_sig && return value isa TypeVar ? value.ub : value
+  elseif !wrapped_sparams && abstract_sig && p isa TypeVar
+    return p.ub
+  end
+  return p
+end
+
+isunbound_sparam(p) = wrapped_sparams ? is_sparam_marker(p) && !is_pinned_sparam(p) : p isa TypeVar
+
+function sparam_name(sig, index)
+  for _ in 1:(index-1)
+    sig = sig.body
+  end
+  return sig.var.name
+end
+
 function walk_code(f, x)
   prewalk(x) do x
     if x isa Core.ReturnNode && isdefined(x, :val)
@@ -40,16 +73,16 @@ function walk_code(f, x)
 end
 
 function inline_sparams!(code, sig, sps)
-  unbound = any(p -> p isa TypeVar, sps)
+  unbound = any(isunbound_sparam, sps)
   if unbound
     # Keep undefined parameters out of partially_inline!'s value substitution,
-    # but pass their TypeVars for instantiation of foreigncall/cfunction types.
+    # but retain their type information for foreigncall/cfunction instantiation.
     for i in eachindex(code)
       code[i] = walk_code(code[i]) do x
         if isexpr(x, :isdefined) && isexpr(x.args[1], :static_parameter) &&
-           sps[x.args[1].args[1]] isa TypeVar
+           isunbound_sparam(sps[x.args[1].args[1]])
           false
-        elseif isexpr(x, :static_parameter) && sps[x.args[1]] isa TypeVar
+        elseif isexpr(x, :static_parameter) && isunbound_sparam(sps[x.args[1]])
           UnboundStaticParameter(x.args[1])
         else
           x
@@ -113,11 +146,13 @@ function meta(T; types = T, world=nothing)
   if types !== T
     sps = ccall(:jl_type_intersection_with_env, Any, (Any, Any), types, method.sig)[2]
   end
-  if !Base.isdispatchtuple(types)
-    # For abstract signatures the upper bound approximates an unknown runtime value.
-    sps = svec(map(p -> p isa TypeVar ? p.ub : p, sps)...)
+  raw_sps = sps
+  abstract_sig = !Base.isdispatchtuple(types)
+  if wrapped_sparams || abstract_sig
+    sps = svec(map(p -> normalize_sparam(p, abstract_sig), sps)...)
   end
-  mi = Core.Compiler.specialize_method(method, types, sps)
+  # Julia's method instance needs the original uncertainty markers.
+  mi = Core.Compiler.specialize_method(method, types, wrapped_sparams ? raw_sps : sps)
   # Once a method has been interpreted, `uncompressed_ast` returns its own `CodeInfo`.
   ci = hasgenerator(mi) ? get_staged(mi, world) : copy(Base.uncompressed_ast(method))
   inline_sparams!(ci.code, method.sig, sps)
