@@ -141,6 +141,23 @@ function sharedvars(ir::IR)
   return shared
 end
 
+function immediateuse(v, ex)
+  if isexpr(ex, :(=))
+    return ex.args[1] isa Slot && ex.args[2] === v
+  end
+  isexpr(ex, :call) || return false
+  for arg in ex.args
+    arg === v && return true
+    # Earlier operands must be safe to evaluate before the inlined statement.
+    if arg isa GlobalRef
+      isconst(arg.mod, arg.name) && isdefined(arg.mod, arg.name) || return false
+    elseif arg isa Union{Slot,Expr,Symbol}
+      return false
+    end
+  end
+  return false
+end
+
 function ast(cx::ASTCtx, b::Block)
   usages = Dict()
   prewalk(b) do x
@@ -149,13 +166,19 @@ function ast(cx::ASTCtx, b::Block)
   end
   exs = []
   env = merge(Dict{Any,Any}(cx.args), cx.env)
-  for v in keys(b)
+  brs = branches(b)
+  terminal = length(brs) == 1 && isreturn(brs[1]) ? returnvalue(brs[1]) :
+             length(brs) == 2 ? brs[1].condition : nothing
+  vs = keys(b)
+  for (i, v) in enumerate(vs)
     ex = b[v].expr
     if v in cx.shared
       tmp = gensym("tmp")
       push!(exs, :($tmp = $(rename(env, ex))))
       env[v] = cx.env[v] = tmp
-    elseif cx.inline && get(usages, v, 0) == 1 && !(ex isa Slot) # TODO not correct
+    elseif cx.inline && get(usages, v, 0) == 1 && !(ex isa Slot) &&
+        (!isexpr(ex) || isexpr(ex, :call)) &&
+        (i < length(vs) ? immediateuse(v, b[vs[i+1]].expr) : terminal === v)
       env[v] = rename(env, ex)
     elseif get(usages, v, 0) == 0
       isexpr(ex) && push!(exs, rename(env, ex))

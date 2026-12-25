@@ -72,3 +72,25 @@ ex = reloop(ir)
 for i in -1:5
   @test eval(:(let arg2 = $i; $ex; end)) == sumloop(i)
 end
+
+# Inlining must preserve evaluation order (#188).
+reloop_read(r) = (a = r[]; r[] = 2; a)
+reloop_reverse(r) = (a = popfirst!(r); b = popfirst!(r); b - a)
+
+reloop_global = 1
+reloop_write_global!() = (global reloop_global = 2; 3)
+reloop_read_global() = (a = reloop_write_global!(); (reloop_global, a))
+
+@testset "Reloop evaluation order" begin
+  for inline in (true, false)
+    ex = reloop(IR(typeof(reloop_read), Base.RefValue{Int}); inline)
+    @test eval(:(let arg2 = $(Ref(1)); $ex; end)) == 1
+
+    ex = reloop(IR(typeof(reloop_reverse), Vector{Int}); inline)
+    @test eval(:(let arg2 = [1, 3]; $ex; end)) == 2
+
+    global reloop_global = 1
+    ex = reloop(IR(typeof(reloop_read_global)); inline)
+    @test eval(:(let; $ex; end)) == (2, 3)
+  end
+end
